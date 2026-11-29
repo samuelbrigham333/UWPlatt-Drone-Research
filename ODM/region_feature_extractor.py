@@ -33,10 +33,13 @@ memory usage low when processing large orthomosaics.
 """
 
 import numpy as np
+from ODM.superpixel_selection import window_for_mask
 
 
 class RegionFeatureExtractor:
-    def __init__(self, labels, pixel_area_m2=0.0025, tile_number=None):
+    def __init__(
+        self, labels, pixel_area_m2=0.0025, tile_number=None, *, label_id_offset=None, tile_window = None
+    ):
         """
         Parameters
         ----------
@@ -53,6 +56,8 @@ class RegionFeatureExtractor:
 
         tile_number : int, optional
             Tile number used to create unique region IDs.
+        label_id_offset : int, optional
+            Current tile's offset used by the superpixel label raster writer.
         """
 
         if labels is None:
@@ -69,6 +74,8 @@ class RegionFeatureExtractor:
         self.labels = labels
         self.pixel_area_m2 = float(pixel_area_m2)
         self.tile_number = tile_number
+        self.label_id_offset = label_id_offset
+        self.tile_window = tile_window
 
         self.features = {}
 
@@ -190,6 +197,21 @@ class RegionFeatureExtractor:
                 "area_m2": area_m2,
                 "region_id": unique_id,
             }
+
+            if self.label_id_offset is not None:
+                region["raster_id"] = int(region_id) + self.label_id_offset + 1
+
+            if self.tile_window is not None:
+                crop_window = window_for_mask(
+                    mask,
+                    row_offset = self.tile_window.row_off,
+                    col_offset= self.tile_window.col_off,
+                )
+                region["crop_col"] = crop_window.col_off
+                region["crop_row"] = crop_window.row_off
+                region["crop_width"] = crop_window.width
+                region["crop_height"] = crop_window.height
+
 
             if self.tile_number is not None:
                 region["tile"] = self.tile_number

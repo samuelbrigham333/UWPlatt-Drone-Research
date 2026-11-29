@@ -1,3 +1,6 @@
+mod preview_command;
+mod python_bridge;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   tauri::Builder::default()
@@ -11,6 +14,10 @@ pub fn run() {
       }
       Ok(())
     })
+    .invoke_handler(tauri::generate_handler![
+      preview_command::generate_orthomosaic_preview,
+      python_bridge::inspect_superpixel,
+    ])
     .run(tauri::generate_context!())
     .expect("error while building tauri application");
 }

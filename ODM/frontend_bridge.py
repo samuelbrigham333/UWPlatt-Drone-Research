@@ -19,13 +19,8 @@ from pathlib import Path
 
 from ODM.command_builder import BEST_GSD_ORTHOPHOTO_RESOLUTION
 from ODM.orthomosaic_preview import OrthomosaicPreviewService
+from ODM.superpixel_selection import build_superpixel_response
 
-
-import inspect
-
-
-print("preview service imported from:", inspect.getfile(OrthomosaicPreviewService), flush=True)
-print("available methods:", dir(OrthomosaicPreviewService), flush=True)
 
 # Parse user-selected paths here instead of depending on the CLI UI module.
 def parse_path(value):
@@ -216,13 +211,11 @@ def generate_preview(
     
 
 def main():
-
     if len(sys.argv) < 2:
         raise ValueError("An operation or ODM request is required.")
     operation = sys.argv[1]
 
     if operation == 'preview':
-
         if len(sys.argv) < 4:
             raise ValueError('Preview operation requires raster path and output path.')
 
@@ -230,12 +223,26 @@ def main():
         output_path = sys.argv[3]
 
         result = generate_preview(
-            raster_path = raster_path,
-            output_path = output_path
+            raster_path=raster_path,
+            output_path=output_path,
         )
 
-        print("DEBUG result: ", result, flush=True)
+        print(json.dumps(result), flush=True)
 
+    elif operation == "inspect-superpixel":
+        if len(sys.argv) != 7:
+            raise ValueError(
+                "inspect-superpixel requires five arguments in this order: "
+                "label TIFF path, aligned RGB TIFF path, feature CSV path, row, column."
+            )
+
+        labels_path = sys.argv[2]
+        rgb_path = sys.argv[3]
+        csv_path = sys.argv[4]
+        row = int(sys.argv[5])
+        col = int(sys.argv[6])
+
+        result = build_superpixel_response(labels_path, rgb_path, csv_path, row, col)
         print(json.dumps(result), flush=True)
 
     else:
@@ -246,9 +253,8 @@ def main():
             if len(sys.argv) > 2
             else 'job-legacy'
         )
-        #"C:\Users\ambri\OneDrive - University of Wisconsin - Platteville\Desktop\Drone Stuff\SplitTestOutput\SplitTest027\odm_orthophoto\odm_orthophoto.original.tif"
-
         return run_request(request, job_id)
+
 
 if __name__ == '__main__':
     try:

@@ -201,9 +201,6 @@ class ODMApplication:
                         )
                         overlay_writer.write_overlay(labels, window)
                         overlay_writer.write_multispectral_overlay(labels, window)
-                        # * Make the next tile's IDs unique.*
-                        if valid_labels.size:
-                            id_offset += int(valid_labels.max()) + 1
                         for name, raster in index_rasters.items():
                             FeatureInspector.print_feature_diagnostic(name, raster)
                         print("\n[3/3] Extracting region statistics...")
@@ -211,6 +208,8 @@ class ODMApplication:
                             labels=labels,
                             pixel_area_m2=pixel_area_m2,
                             tile_number=tile_number,
+                            label_id_offset=id_offset,
+                            tile_window=window,
                         )
                         extractor.add_feature("Red", tile[0])
                         extractor.add_feature("Green", tile[1])
@@ -220,6 +219,9 @@ class ODMApplication:
                         regions = extractor.get_features()
                         print(f"      Regions extracted: {len(regions):,}")
                         all_regions.update(regions)
+                        # Make the next tile's IDs unique.
+                        if valid_labels.size:
+                            id_offset += int(valid_labels.max()) + 1
                         del tile
                         del labels
                         del valid_labels
