@@ -5,11 +5,10 @@
  * Responsibilities:
  * 1. Load prepared RGB and multispectral examples from a JSON manifest.
  * 2. Show one isolated superpixel at a time for human classification.
- * 3. Keep Grass / Clover / Other decisions in React state.
- * 4. Allow navigation and correction without writing training data yet.
+ * 3. Save and restore Grass / Clover / Other decisions as a CSV.
  *
  * The manifest is generated from the real superpixel label raster by
- * ODM/prepare_training_samples.py. Model training is NOT performed here.
+ * ODM/testing-tools/prepare_training_samples.py. Train with ODM.vegetation_model.
  */
 
 import { useMemo, useState, type ChangeEvent } from 'react';
@@ -39,6 +38,8 @@ type TrainingManifest = {
 type SampleLabels = Record<number, VegetationClass>;
 
 const CLASS_OPTIONS: VegetationClass[] = ['Grass', 'Clover', 'Other'];
+const LABEL_HEADER = 'run_id,raster_id,class_name';
+const RUN_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 
 // ==========================================================
 // MANIFEST VALIDATION
@@ -74,6 +75,10 @@ export default function SuperpixelAnalyzing() {
   const [manifest, setManifest] = useState<TrainingManifest | null>(null);
   const [index, setIndex] = useState(0);
   const [labels, setLabels] = useState<SampleLabels>({});
+  const [runId, setRunId] = useState('');
+  const [labelsDirty, setLabelsDirty] = useState(false);
+  const [loadingFile, setLoadingFile] = useState(false);
+  const validRunId = RUN_ID_PATTERN.test(runId.trim());
   const [error, setError] = useState('');
   const [onlyUnlabeled, setOnlyUnlabeled] = useState(false);
 
@@ -106,10 +111,13 @@ export default function SuperpixelAnalyzing() {
   // ==========================================================
 
   async function loadManifest(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
+    const input = event.currentTarget;
+    const file = input.files?.[0];
     if (!file) return;
 
     try {
+      if (labelsDirty && !window.confirm('Replace the current samples and labels?')) return;
+      setLoadingFile(true);
       const parsed: unknown = JSON.parse(await file.text());
       if (!isTrainingManifest(parsed)) {
         throw new Error('This JSON file is not a valid superpixel training manifest.');
@@ -122,13 +130,16 @@ export default function SuperpixelAnalyzing() {
 
       setManifest(parsed);
       setLabels({});
+      setRunId('');
+      setLabelsDirty(false);
       setIndex(0);
       setError('');
       setOnlyUnlabeled(false);
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : String(problem));
     } finally {
-      event.target.value = '';
+      input.value = '';
+      setLoadingFile(false);
     }
   }
 
@@ -179,9 +190,10 @@ export default function SuperpixelAnalyzing() {
   }
 
   function classify(value: VegetationClass) {
-    if (!activeSample) return;
+    if (!activeSample || !validRunId || loadingFile) return;
 
     setLabels(current => ({ ...current, [activeSample.id]: value }));
+    setLabelsDirty(true);
 
     // Advance to the next unclassified region after each decision.
     const next = samples.findIndex((sample, sampleIndex) =>
@@ -192,12 +204,77 @@ export default function SuperpixelAnalyzing() {
   }
 
   function clearClassification() {
-    if (!activeSample) return;
+    if (!activeSample || loadingFile) return;
     setLabels(current => {
       const next = { ...current };
       delete next[activeSample.id];
       return next;
     });
+    setLabelsDirty(true);
+  }
+
+  function saveLabels() {
+    const id = runId.trim();
+
+    if (!manifest || !validRunId || loadingFile) {
+      setError('Enter a run ID using letters, numbers, dots, underscores, or hyphens.');
+      return;
+    }
+
+    const rows = Object.entries(labels)
+      .sort(([left], [right]) => Number(left) - Number(right))
+      .map(([regionId, className]) => `${id},${regionId},${className}`);
+
+    const csv = [LABEL_HEADER, ...rows].join('\r\n') + '\r\n';
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${id}-labels.csv`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setLabelsDirty(false);
+    setError('');
+  }
+
+  async function loadLabels(event: ChangeEvent<HTMLInputElement>) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file || !manifest || !validRunId) return;
+
+    try {
+      if (labelsDirty && !window.confirm('Replace the current labels with this file?')) return;
+      setLoadingFile(true);
+      const lines = (await file.text()).replace(/^\uFEFF/, '').trimEnd().split(/\r?\n/);
+      if (lines.shift() !== LABEL_HEADER) {
+        throw new Error('Choose a labels CSV exported by this workspace.');
+      }
+
+      const sampleIds = new Set(manifest.samples.map(sample => sample.id));
+      const restored: SampleLabels = {};
+      for (const [index, line] of lines.entries()) {
+        const fields = line.split(',');
+        const [rowRunId, rawId, rawClass] = fields;
+        const id = Number(rawId);
+        const className = CLASS_OPTIONS.find(option => option === rawClass);
+        if (
+          fields.length !== 3 || rowRunId !== runId.trim() ||
+          !/^[1-9]\d*$/.test(rawId) || !sampleIds.has(id) ||
+          !className || Object.hasOwn(restored, id)
+        ) {
+          throw new Error(`Invalid label on CSV line ${index + 2}. Check the run ID, region ID, and class.`);
+        }
+        restored[id] = className;
+      }
+      setLabels(restored);
+      setLabelsDirty(false);
+      setIndex(0);
+      setError('');
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : String(problem));
+    } finally {
+      input.value = '';
+      setLoadingFile(false);
+    }
   }
 
   // ==========================================================
@@ -214,7 +291,7 @@ export default function SuperpixelAnalyzing() {
         </div>
         <label className="training-file-button">
           Load training samples
-          <input type="file" accept=".json,application/json" onChange={loadManifest} />
+          <input type="file" accept=".json,application/json" onChange={loadManifest} disabled={loadingFile} />
         </label>
       </header>
 
@@ -311,6 +388,26 @@ export default function SuperpixelAnalyzing() {
         </section>
       ) : (
         <>
+          <section className="training-file-section" aria-label="Label session">
+            <div className="training-controls">
+              <label>
+                Segmentation run ID
+                <input
+                  value={runId}
+                  disabled={labeledCount > 0 || loadingFile}
+                  onChange={event => setRunId(event.target.value)}
+                  placeholder="field-a-flight-01-seg-01"
+                />
+              </label>
+              <button type="button" onClick={saveLabels} disabled={!validRunId || loadingFile}>
+                Download labels CSV
+              </button>
+              <label className="training-file-button">
+                Restore labels CSV
+                <input type="file" accept=".csv,text/csv" disabled={!validRunId || loadingFile} onChange={loadLabels} />
+              </label>
+            </div>
+          </section>
           <section className="training-summary" aria-label="Training progress">
             <div><span>Samples</span><strong>{samples.length}</strong></div>
             <div><span>Labeled</span><strong>{labeledCount}</strong></div>
@@ -344,6 +441,7 @@ export default function SuperpixelAnalyzing() {
                         type="button"
                         className={selectedClass === option ? 'selected' : ''}
                         aria-pressed={selectedClass === option}
+                        disabled={!validRunId || loadingFile}
                         onClick={() => classify(option)}
                       >
                         {option}
@@ -353,7 +451,7 @@ export default function SuperpixelAnalyzing() {
                   <div className="training-controls">
                     <button type="button" disabled={index === 0} onClick={() => navigate(-1)}>Previous</button>
                     <button type="button" disabled={index === samples.length - 1} onClick={() => navigate(1)}>Next / Skip</button>
-                    <button type="button" disabled={!selectedClass} onClick={clearClassification}>Clear label</button>
+                    <button type="button" disabled={!selectedClass || loadingFile} onClick={clearClassification}>Clear label</button>
                     <label>
                       <input type="checkbox" checked={onlyUnlabeled} onChange={e => setOnlyUnlabeled(e.target.checked)} />
                       Navigate unlabeled only
@@ -383,7 +481,7 @@ export default function SuperpixelAnalyzing() {
             <div className="training-progress-bar" role="progressbar" aria-label="Labeling progress" aria-valuenow={labeledCount} aria-valuemin={0} aria-valuemax={samples.length || 1}>
               <div style={{ width: `${samples.length ? (100 * labeledCount) / samples.length : 0}%` }} />
             </div>
-            <p>Labels are currently held only in memory. CSV saving and model training will be added later.</p>
+            {labelsDirty && <p>Download the labels CSV to keep your latest changes.</p>}
           </footer>
         </>
       )}

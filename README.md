@@ -424,7 +424,56 @@ Human labeling workflow
 
 Dataset export for machine learning
 
-Future Goals
+## Train and apply the vegetation classifier
+
+Run these commands from the repository root using the Python environment that runs ODM.
+For each segmentation run, prepare the labeling manifest from its aligned rasters:
+
+```powershell
+python ODM/testing-tools/prepare_training_samples.py --labels superpixel_labels.tif --rgb rgb_orthomosaic_aligned.tif --multispectral multispectral.tif --output samples.json
+```
+
+Open **Train AI Model**, load the manifest, and enter a unique segmentation run ID.
+Label regions and download the labels CSV. To resume, load the same manifest,
+enter the same run ID, and restore the latest CSV.
+
+Create a `training-runs.json` like the example below. Paths are relative to the
+configuration file. Keep repeat flights over the same field in the same group.
+The training groups need examples of all three classes. Include a labeled test
+group to measure performance on imagery excluded from training.
+
+```json
+{
+  "feature_columns": ["NDVI_mean", "GNDVI_mean", "NDRE_mean"],
+  "test_groups": ["field-b"],
+  "runs": [
+    {
+      "run_id": "field-a-01",
+      "group": "field-a",
+      "features": "field-a/region_features.csv",
+      "labels": "field-a/field-a-01-labels.csv"
+    },
+    {
+      "run_id": "field-b-01",
+      "group": "field-b",
+      "features": "field-b/region_features.csv",
+      "labels": "field-b/field-b-01-labels.csv"
+    }
+  ]
+}
+```
+
+```powershell
+python -m ODM.vegetation_model train --config training-runs.json --model outputs/vegetation.joblib --report outputs/evaluation.json
+python -m ODM.vegetation_model predict --model outputs/vegetation.joblib --features field-c/region_features.csv --labels field-c/superpixel_labels.tif --csv outputs/predictions.csv --map outputs/classified.tif
+```
+
+The training report contains per-class scores and a confusion matrix for the held-out
+groups. The prediction command expects the feature CSV and label raster from the same
+segmentation run. The GeoTIFF uses 1 for Grass, 2 for Clover, 3 for Other, and 0 for
+nodata. Load only model artifacts from trusted sources.
+
+## Future Goals
 
 The longer-term goal is to create a reusable drone-image analysis pipeline capable of:
 
