@@ -1,6 +1,6 @@
 
 //for vieweing the superpixel rending for editing onto the page.
-function Superpixel(){
+export function Superpixel(){
     return (
       <img>
 

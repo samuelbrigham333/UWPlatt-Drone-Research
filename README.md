@@ -427,11 +427,16 @@ Dataset export for machine learning
 ## Train and apply the vegetation classifier
 
 Run these commands from the repository root using the Python environment that runs ODM.
-For each segmentation run, prepare the labeling manifest from its aligned rasters:
+For each segmentation run, use the original full-resolution georeferenced RGB orthomosaic.
+Keep the multispectral raster on the same grid as the superpixel labels.
 
 ```powershell
-python ODM/testing-tools/prepare_training_samples.py --labels superpixel_labels.tif --rgb rgb_orthomosaic_aligned.tif --multispectral multispectral.tif --output samples.json
+python ODM/testing-tools/prepare_training_samples.py --labels superpixel_labels.tif --rgb rgb_orthomosaic_original.tif --multispectral multispectral.tif --output samples-native.json
 ```
+
+The generator projects each mask onto the RGB grid and stores native-size PNGs by default.
+Check alignment on a few regions with `--limit 10` before generating a large manifest.
+Use `--max-side 512` only if you need smaller files. Existing JSON previews retain their original resolution.
 
 Open **Train AI Model**, load the manifest, and enter a unique segmentation run ID.
 Label regions and download the labels CSV. To resume, load the same manifest,

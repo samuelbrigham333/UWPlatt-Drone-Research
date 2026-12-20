@@ -5,13 +5,14 @@
  * Responsibilities:
  * 1. Load prepared RGB and multispectral examples from a JSON manifest.
  * 2. Show one isolated superpixel at a time for human classification.
- * 3. Save and restore Grass / Clover / Other decisions as a CSV.
+ * 3. Save and restore all review decisions, including uncertain samples.
  *
  * The manifest is generated from the real superpixel label raster by
  * ODM/testing-tools/prepare_training_samples.py. Train with ODM.vegetation_model.
  */
 
-import { useMemo, useState, type ChangeEvent } from 'react';
+import { useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { chooseTiffFile } from '../lib/odmBridge';
 import '../styling/superpixelAnalyzing.css';
 
@@ -19,7 +20,8 @@ import '../styling/superpixelAnalyzing.css';
 // TYPES
 // ==========================================================
 
-type VegetationClass = 'Grass' | 'Clover' | 'Other';
+const CLASS_OPTIONS = ['Grass', 'Clover', 'Mixture', 'Other', 'Uncertain'] as const;
+type VegetationClass = typeof CLASS_OPTIONS[number];
 
 type SuperpixelSample = {
   id: number;
@@ -37,7 +39,6 @@ type TrainingManifest = {
 
 type SampleLabels = Record<number, VegetationClass>;
 
-const CLASS_OPTIONS: VegetationClass[] = ['Grass', 'Clover', 'Other'];
 const LABEL_HEADER = 'run_id,raster_id,class_name';
 const RUN_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 
@@ -76,11 +77,15 @@ export default function SuperpixelAnalyzing() {
   const [index, setIndex] = useState(0);
   const [labels, setLabels] = useState<SampleLabels>({});
   const [runId, setRunId] = useState('');
+  const [labelsPath, setLabelsPath] = useState('');
+  const labelsPicker = useRef<HTMLInputElement>(null);
   const [labelsDirty, setLabelsDirty] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
   const validRunId = RUN_ID_PATTERN.test(runId.trim());
   const [error, setError] = useState('');
   const [onlyUnlabeled, setOnlyUnlabeled] = useState(false);
+  const [actualSize, setActualSize] = useState(false);
+  const [dimensions, setDimensions] = useState('');
 
   const [orthomosaicPaths, setOrthomosaicPaths] = useState({
     multispectral: '',
@@ -95,7 +100,7 @@ export default function SuperpixelAnalyzing() {
   const selectedClass = activeSample ? labels[activeSample.id] : undefined;
 
   const classCounts = useMemo(() => {
-    const counts = { Grass: 0, Clover: 0, Other: 0 };
+    const counts = { Grass: 0, Clover: 0, Mixture: 0, Other: 0, Uncertain: 0 };
     samples.forEach(sample => {
       const classification = labels[sample.id];
       if (classification) counts[classification]++;
@@ -103,7 +108,8 @@ export default function SuperpixelAnalyzing() {
     return counts;
   }, [samples, labels]);
 
-  const labeledCount = classCounts.Grass + classCounts.Clover + classCounts.Other;
+  const labeledCount = Object.values(classCounts).reduce((sum, count) => sum + count, 0);
+  const trainingCount = labeledCount - classCounts.Uncertain;
   const remainingCount = samples.length - labeledCount;
 
   // ==========================================================
@@ -131,6 +137,7 @@ export default function SuperpixelAnalyzing() {
       setManifest(parsed);
       setLabels({});
       setRunId('');
+      setLabelsPath('');
       setLabelsDirty(false);
       setIndex(0);
       setError('');
@@ -236,15 +243,26 @@ export default function SuperpixelAnalyzing() {
     setError('');
   }
 
-  async function loadLabels(event: ChangeEvent<HTMLInputElement>) {
-    const input = event.currentTarget;
-    const file = input.files?.[0];
-    if (!file || !manifest || !validRunId) return;
+  async function loadLabels(file?: File) {
+    const path = labelsPath.trim().replace(/^"(.*)"$/, '$1');
+    if ((!file && !path) || !manifest || !validRunId || loadingFile) return;
 
     try {
       if (labelsDirty && !window.confirm('Replace the current labels with this file?')) return;
       setLoadingFile(true);
-      const lines = (await file.text()).replace(/^\uFEFF/, '').trimEnd().split(/\r?\n/);
+      let csv: string;
+      if (file) {
+        csv = await file.text();
+      } else if (isTauri()) {
+        csv = await invoke<string>('read_labels_csv', { path });
+      } else {
+        const response = await fetch('/local-labels', {
+          method: 'POST', headers: { 'X-Labels-Request': '1' }, body: path,
+        });
+        if (!response.ok) throw new Error('Cannot read this local labels CSV. Check the path or use Browse.');
+        csv = await response.text();
+      }
+      const lines = csv.replace(/^\uFEFF/, '').trimEnd().split(/\r?\n/);
       if (lines.shift() !== LABEL_HEADER) {
         throw new Error('Choose a labels CSV exported by this workspace.');
       }
@@ -266,13 +284,13 @@ export default function SuperpixelAnalyzing() {
         restored[id] = className;
       }
       setLabels(restored);
+      if (file) setLabelsPath('');
       setLabelsDirty(false);
       setIndex(0);
       setError('');
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : String(problem));
     } finally {
-      input.value = '';
       setLoadingFile(false);
     }
   }
@@ -381,7 +399,7 @@ export default function SuperpixelAnalyzing() {
           <h2>No training samples loaded</h2>
           <p>
             Generate a training manifest from <code>superpixel_labels.tif</code>,
-            <code>rgb_orthomosaic_aligned.tif</code>, and the original multispectral
+            the original full-resolution georeferenced RGB orthomosaic, and the multispectral
             orthomosaic. Then use <strong>Load training samples</strong> above.
           </p>
           <p>The interface uses real superpixel images; it does not generate example vegetation.</p>
@@ -402,19 +420,35 @@ export default function SuperpixelAnalyzing() {
               <button type="button" onClick={saveLabels} disabled={!validRunId || loadingFile}>
                 Download labels CSV
               </button>
-              <label className="training-file-button">
-                Restore labels CSV
-                <input type="file" accept=".csv,text/csv" disabled={!validRunId || loadingFile} onChange={loadLabels} />
-              </label>
             </div>
+            <form onSubmit={event => { event.preventDefault(); void loadLabels(); }}>
+              <label htmlFor="labels-path">Restore labels CSV</label>
+              <div className="training-path-row">
+                <input id="labels-path" value={labelsPath} disabled={loadingFile}
+                  placeholder="Paste the full path to your labels.csv"
+                  onChange={event => setLabelsPath(event.target.value)} />
+                <input hidden type="file" ref={labelsPicker} accept=".csv,text/csv"
+                  onChange={event => {
+                    const file = event.target.files?.[0];
+                    event.target.value = '';
+                    if (file) void loadLabels(file);
+                  }} />
+                <button type="button" disabled={!validRunId || loadingFile}
+                  onClick={() => labelsPicker.current?.click()}>Browse</button>
+                <button type="submit" disabled={!validRunId || loadingFile || !labelsPath.trim()}>Restore</button>
+              </div>
+            </form>
           </section>
           <section className="training-summary" aria-label="Training progress">
             <div><span>Samples</span><strong>{samples.length}</strong></div>
-            <div><span>Labeled</span><strong>{labeledCount}</strong></div>
+            <div><span>Reviewed</span><strong>{labeledCount}</strong></div>
             <div><span>Remaining</span><strong>{remainingCount}</strong></div>
             <div><span>Grass</span><strong>{classCounts.Grass}</strong></div>
             <div><span>Clover</span><strong>{classCounts.Clover}</strong></div>
+            <div><span>Mixture</span><strong>{classCounts.Mixture}</strong></div>
             <div><span>Other</span><strong>{classCounts.Other}</strong></div>
+            <div><span>Uncertain</span><strong>{classCounts.Uncertain}</strong></div>
+            <div><span>Usable for training</span><strong>{trainingCount}</strong></div>
           </section>
 
           <div className="training-workspace">
@@ -430,8 +464,16 @@ export default function SuperpixelAnalyzing() {
 
               {activeSample ? (
                 <>
-                  <div className="training-main-preview">
-                    <img src={activeSample.rgb} alt={`Isolated RGB image of superpixel ${activeSample.id}`} />
+                  <div key={activeSample.rgb.slice(0, 64) + activeSample.id}
+                    className={`training-main-preview${actualSize ? ' actual-size' : ''}`}>
+                    <img src={activeSample.rgb} alt={`Isolated RGB image of superpixel ${activeSample.id}`}
+                      onLoad={({ currentTarget }) => setDimensions(`${currentTarget.naturalWidth} × ${currentTarget.naturalHeight}`)} />
+                  </div>
+                  <div className="training-controls">
+                    <span>RGB crop {dimensions} px</span>
+                    <button type="button" aria-pressed={actualSize} onClick={() => setActualSize(!actualSize)}>
+                      {actualSize ? 'Fit preview' : 'Actual size (100%)'}
+                    </button>
                   </div>
                   <p className="training-help">What is this superpixel mostly made of?</p>
                   <div className="training-class-buttons">
@@ -444,13 +486,13 @@ export default function SuperpixelAnalyzing() {
                         disabled={!validRunId || loadingFile}
                         onClick={() => classify(option)}
                       >
-                        {option}
+                        {option === 'Uncertain' ? 'Uncertain / Skip' : option}
                       </button>
                     ))}
                   </div>
                   <div className="training-controls">
                     <button type="button" disabled={index === 0} onClick={() => navigate(-1)}>Previous</button>
-                    <button type="button" disabled={index === samples.length - 1} onClick={() => navigate(1)}>Next / Skip</button>
+                    <button type="button" disabled={index === samples.length - 1} onClick={() => navigate(1)}>Next</button>
                     <button type="button" disabled={!selectedClass || loadingFile} onClick={clearClassification}>Clear label</button>
                     <label>
                       <input type="checkbox" checked={onlyUnlabeled} onChange={e => setOnlyUnlabeled(e.target.checked)} />

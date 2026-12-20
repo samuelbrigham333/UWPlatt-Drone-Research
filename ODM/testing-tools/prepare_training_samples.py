@@ -22,7 +22,8 @@ from pathlib import Path
 import numpy as np
 import rasterio
 from PIL import Image
-from rasterio.windows import Window
+from rasterio.windows import Window, from_bounds
+from rasterio.warp import reproject, transform_bounds
 
 
 # ==========================================================
@@ -49,7 +50,8 @@ def as_png_uri(channels, mask, max_side):
     rgb = np.moveaxis(channels, 0, -1).astype(np.uint8)
     alpha = (mask.astype(np.uint8) * 255)
     image = Image.fromarray(np.dstack([rgb, alpha]), mode="RGBA")
-    image.thumbnail((max_side, max_side), Image.Resampling.NEAREST)
+    if max_side:
+        image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
 
     buffer = BytesIO()
     image.save(buffer, format="PNG", optimize=True)
@@ -104,13 +106,49 @@ def require_same_grid(reference, other, name):
         raise ValueError(f"{name} does not match the superpixel label grid.")
 
 
-def build_manifest(label_path, rgb_path, multispectral_path, output_path, max_side=240, limit=0):
+def native_rgb_crop(labels, rgb, window, mask, label_id):
+    """Move the region mask onto the original RGB grid, preserving RGB detail."""
+    if (labels.crs == rgb.crs and labels.shape == rgb.shape
+            and labels.transform == rgb.transform):
+        crop = window
+        selected = mask
+    else:
+        if not labels.crs or not rgb.crs:
+            raise ValueError("Different RGB and label grids require georeferenced rasters.")
+        bounds = labels.window_bounds(window)
+        if labels.crs != rgb.crs:
+            bounds = transform_bounds(labels.crs, rgb.crs, *bounds)
+        extent = from_bounds(*bounds, transform=rgb.transform)
+        left, top = np.floor([extent.col_off, extent.row_off]).astype(int)
+        right, bottom = np.ceil([extent.col_off + extent.width,
+                                 extent.row_off + extent.height]).astype(int)
+        if right <= 0 or bottom <= 0 or left >= rgb.width or top >= rgb.height:
+            raise ValueError(f"RGB orthomosaic does not cover superpixel {label_id}.")
+        crop = Window.from_slices((max(0, top), min(rgb.height, bottom)),
+                                  (max(0, left), min(rgb.width, right)))
+        projected = np.zeros((crop.height, crop.width), dtype=np.uint8)
+        reproject(mask.astype(np.uint8), projected,
+                  src_transform=labels.window_transform(window), src_crs=labels.crs,
+                  dst_transform=rgb.window_transform(crop), dst_crs=rgb.crs,
+                  resampling=rasterio.enums.Resampling.nearest)
+        selected = projected.astype(bool)
+
+    selected = selected & (rgb.dataset_mask(window=crop) > 0)
+    if not selected.any():
+        raise ValueError(f"No valid RGB pixels for superpixel {label_id}. Check alignment.")
+    channels = rgb.read([1, 2, 3], window=crop)
+    if channels.dtype != np.uint8:
+        channels = np.stack([normalize_band(band.astype(np.float32), selected)
+                             for band in channels])
+    return channels, selected
+
+
+def build_manifest(label_path, rgb_path, multispectral_path, output_path, max_side=0, limit=0):
     """Create one isolated RGB and multispectral crop per superpixel label."""
     with rasterio.open(label_path) as labels, \
          rasterio.open(rgb_path) as rgb, \
          rasterio.open(multispectral_path) as ms:
 
-        require_same_grid(labels, rgb, "Aligned RGB orthomosaic")
         require_same_grid(labels, ms, "Multispectral orthomosaic")
         if rgb.count < 3 or ms.count < 3:
             raise ValueError("Both input orthomosaics need at least three bands.")
@@ -132,7 +170,7 @@ def build_manifest(label_path, rgb_path, multispectral_path, output_path, max_si
             window = Window(left, top, right - left, bottom - top)
             mask = labels.read(1, window=window) == label_id
 
-            rgb_channels = rgb.read([1, 2, 3], window=window)
+            rgb_channels, rgb_mask = native_rgb_crop(labels, rgb, window, mask, label_id)
             # The original backend assumes band 3=NIR, 1=red and 2=green.
             ms_channels = ms.read([3, 1, 2], window=window)
             ms_display = np.stack([
@@ -140,16 +178,10 @@ def build_manifest(label_path, rgb_path, multispectral_path, output_path, max_si
                 for band in ms_channels
             ])
 
-            if rgb_channels.dtype != np.uint8:
-                rgb_channels = np.stack([
-                    normalize_band(band.astype(np.float32), mask)
-                    for band in rgb_channels
-                ])
-
             manifest["samples"].append({
                 "id": label_id,
                 "pixels": counts[label_id],
-                "rgb": as_png_uri(rgb_channels, mask, max_side),
+                "rgb": as_png_uri(rgb_channels, rgb_mask, max_side),
                 "multispectral": as_png_uri(ms_display, mask, max_side),
             })
             if sequence % 25 == 0:
@@ -171,12 +203,12 @@ def main():
     parser.add_argument("--rgb", type=Path, required=True)
     parser.add_argument("--multispectral", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--max-side", type=int, default=240)
+    parser.add_argument("--max-side", type=int, default=0, help="0 preserves native resolution")
     parser.add_argument("--limit", type=int, default=0, help="0 means all superpixels")
     args = parser.parse_args()
 
-    if args.max_side < 16 or args.limit < 0:
-        parser.error("max-side must be >=16 and limit must be >=0")
+    if (args.max_side != 0 and args.max_side < 16) or args.limit < 0:
+        parser.error("max-side must be 0 or >=16 and limit must be >=0")
 
     build_manifest(args.labels, args.rgb, args.multispectral, args.output, max_side=args.max_side, limit=args.limit)
 

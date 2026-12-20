@@ -15,7 +15,7 @@ from sklearn.metrics import classification_report, confusion_matrix
 from sklearn.pipeline import Pipeline
 
 
-CLASS_CODES = {"Grass": 1, "Clover": 2, "Other": 3}
+CLASS_CODES = {"Grass": 1, "Clover": 2, "Other": 3, "Mixture": 4}
 CLASSES = list(CLASS_CODES)
 NON_PREDICTORS = {
     "raster_id", "region_id", "run_id", "class_name", "tile",
@@ -55,6 +55,10 @@ def labeled_run(run, base, columns):
         raise ValueError(f"{run['labels']} must contain run_id and class_name.")
     if not labels["run_id"].astype("string").eq(run["run_id"]).fillna(False).all():
         raise ValueError(f"{run['labels']} does not match run {run['run_id']}.")
+    # Keep uncertain decisions in the review CSV but out of both model splits.
+    labels = labels.loc[labels["class_name"] != "Uncertain"].copy()
+    if labels.empty:
+        raise ValueError(f"{run['labels']} contains no usable training labels.")
     if not labels["class_name"].isin(CLASSES).all():
         raise ValueError(f"{run['labels']} contains an unknown vegetation class.")
 
